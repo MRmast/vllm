@@ -12,6 +12,9 @@ from vllm.model_executor.kernels.linear import (
     TritonInt8ScaledMMLinearKernel,
     init_int8_linear_kernel,
 )
+from vllm.model_executor.layers.fusion.quant_activation import (
+    expose_input_quant_key,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsScheme,
 )
@@ -127,9 +130,13 @@ class CompressedTensorsW8A8Int8(CompressedTensorsScheme):
                     "Compressed-tensors W8A8 INT8 backend cannot use "
                     "pre-processed weights"
                 )
+            if hasattr(self.kernel, "input_quant_key"):
+                expose_input_quant_key(layer, self.kernel)
             return
 
         self.kernel.process_weights_after_loading(layer)
+        if hasattr(self.kernel, "input_quant_key"):
+            expose_input_quant_key(layer, self.kernel)
 
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -135,6 +136,8 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         medium: str = MEDIUM_GPU,
+        enable_hot_block_protect: bool | None = None,
+        hot_block_max_hit_cap: int | None = None,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
@@ -171,6 +174,22 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+        # Second-Chance (Clock-LRU) hot-block eviction protection.
+        self.enable_hot_block_protect = (
+            os.getenv("VLLM_HOT_BLOCK_PROTECT", "0") == "1"
+            if enable_hot_block_protect is None
+            else enable_hot_block_protect
+        )
+        self.hot_block_max_hit_cap = (
+            max(1, int(os.getenv("VLLM_HOT_BLOCK_MAX_HIT_CAP", "3")))
+            if hot_block_max_hit_cap is None
+            else max(1, hot_block_max_hit_cap)
+        )
+        # Observability counters for ablation analysis.
+        self.num_hot_block_reprieves: int = 0
+        self.num_evicted_cached_blocks: int = 0
+        self.num_evicted_hot_blocks: int = 0
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -674,9 +693,11 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
+        src_hit_count = src_block.hit_count
         for block_hash in self._remove_cached_block_hashes(src_block):
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
+        dst_block.hit_count = src_hit_count
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
@@ -693,7 +714,13 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if self.enable_caching and self.enable_hot_block_protect:
+            ret, reprieves = self.free_block_queue.popleft_n_with_hot_protect(
+                num_blocks
+            )
+            self.num_hot_block_reprieves += reprieves
+        else:
+            ret = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -777,10 +804,15 @@ class BlockPool:
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
 
+        was_hot = block.hit_count > 0
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
             return False
+
+        self.num_evicted_cached_blocks += 1
+        if was_hot:
+            self.num_evicted_hot_blocks += 1
 
         self._emit_block_removed_events(evicted_hashes)
         return True
@@ -802,6 +834,9 @@ class BlockPool:
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
+            if self.enable_caching and block.block_hash is not None:
+                if block.hit_count < self.hot_block_max_hit_cap:
+                    block.hit_count += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
 
@@ -904,6 +939,9 @@ class BlockPool:
         for block in self.blocks:
             block.reset_hash()
         self.free_block_queue.reset_cached_head()
+        self.num_hot_block_reprieves = 0
+        self.num_evicted_cached_blocks = 0
+        self.num_evicted_hot_blocks = 0
 
         if self.metrics_collector:
             self.metrics_collector.reset()

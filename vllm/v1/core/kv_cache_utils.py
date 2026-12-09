@@ -183,6 +183,11 @@ class KVCacheBlock:
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
 
+    # Prefix-cache reuse heat counter for hot-block eviction protection.
+    # Incremented on prefix-cache hits (BlockPool.touch), capped and decayed
+    # during Second-Chance (Clock-LRU) eviction, and reset on eviction.
+    hit_count: int = 0
+
     def set_block_hash(
         self,
         block_hash: BlockHashWithGroupId,
@@ -198,6 +203,7 @@ class KVCacheBlock:
         """Reset the block hash when the block is evicted."""
         self.block_hash = None
         self.block_hash_num_tokens = None
+        self.hit_count = 0
 
     def __repr__(self) -> str:
         # Use block_id instead of KVCacheBlock object to avoid calling __repr__
@@ -207,6 +213,7 @@ class KVCacheBlock:
         return (
             f"KVCacheBlock(block_id={self.block_id}, "
             f"ref_cnt={self.ref_cnt}, "
+            f"hit_count={self.hit_count}, "
             f"block_hash={self.block_hash!r}, "
             f"block_hash_num_tokens={self.block_hash_num_tokens}, "
             f"prev_free_block={prev_block_id}, "
@@ -393,6 +400,52 @@ class FreeKVCacheBlockQueue:
                 curr_block if curr_block is not self.fake_free_list_tail else None
             )
         return ret
+
+    def popleft_n_with_hot_protect(
+        self, n: int
+    ) -> tuple[list[KVCacheBlock], int]:
+        """Pop n free blocks using bounded Second-Chance (Clock-LRU) eviction.
+
+        Uncached blocks (`block_hash is None`) and cold cached blocks
+        (`hit_count == 0`) are popped immediately in LRU order. Hot cached
+        blocks (`hit_count > 0`) receive a second chance: their `hit_count`
+        is decremented by 1 and they are moved to the MRU tail via `append()`.
+
+        Scanning is strictly bounded by `max_skips` so amortized allocation
+        stays O(1) even if every free block is hot.
+
+        Args:
+            n: The number of blocks to pop.
+
+        Returns:
+            A tuple of `(blocks, num_reprieves)` where `blocks` is the list
+            of `n` popped blocks and `num_reprieves` is the number of hot
+            blocks spared during this allocation.
+        """
+        if n == 0:
+            return [], 0
+        assert self.num_free_blocks >= n
+
+        # Spare capacity limits how many blocks we can skip before we must
+        # evict even hot blocks to satisfy the allocation.
+        spare = self.num_free_blocks - n
+        max_skips = min(spare, max(2 * n, 32))#检查最多跳几个块
+        skips = 0
+        ret: list[KVCacheBlock] = []
+
+        while len(ret) < n:
+            block = self.popleft() #从队头弹出 如果
+            if (
+                block.block_hash is not None
+                and block.hit_count > 0
+                and skips < max_skips
+            ):
+                block.hit_count -= 1
+                self.append(block)
+                skips += 1
+            else:
+                ret.append(block)
+        return ret, skips
 
     def remove(self, block: KVCacheBlock) -> None:
         """Remove a block in the free list and reduce num_free_blocks by 1.

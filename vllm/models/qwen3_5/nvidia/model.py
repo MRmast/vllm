@@ -24,6 +24,7 @@
 # limitations under the License.
 """Inference-only Qwen3.5 Series compatible with HuggingFace weights."""
 
+import os
 from collections.abc import Iterable
 from itertools import islice
 from typing import ClassVar, cast
@@ -72,6 +73,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -141,6 +143,21 @@ from .ops.fused_norm_quant import (
 
 logger = init_logger(__name__)
 
+_TRITON_INT8_NORM_FUSION_ENABLED = (
+    os.getenv("VLLM_ENABLE_TRITON_INT8_NORM_FUSION", "0") == "1"
+)
+_TRITON_INT8_NORM_FAST_MODE = (
+    os.getenv("VLLM_TRITON_INT8_NORM_FAST_MODE", "0") == "1"
+)
+_TRITON_INT8_NORM_FN = None
+if _TRITON_INT8_NORM_FUSION_ENABLED:
+    try:
+        from vllm.kernels.triton.fused_rms_norm_int8_quant import (
+            triton_fused_rms_norm_int8_quant as _TRITON_INT8_NORM_FN,
+        )
+    except Exception:
+        _TRITON_INT8_NORM_FN = None
+
 
 def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     """The input quant key of `linear` that the fused norms can produce.
@@ -150,6 +167,8 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     """
     key = get_input_quant_key(linear)
     if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym):
+        return key
+    if key == kInt8DynamicTokenSym and _TRITON_INT8_NORM_FN is not None:
         return key
     # The norm writes block scales for exactly K = hidden_size, in whole
     # 4-column scale tiles (weights only require K % 32 == 0).
@@ -248,6 +267,9 @@ class Qwen3_5RMSNorm(nn.Module):
         """
         allreduce = self.reduce_inputs and residual is not None
         key = None if linear is None else _norm_quant_key(linear)
+        if key == kInt8DynamicTokenSym and write_y:
+            # GDN 需要未量化的归一化激活，此时回退非融合路径
+            key = None
         if key is None:
             if allreduce:
                 assert residual is not None
@@ -257,6 +279,38 @@ class Qwen3_5RMSNorm(nn.Module):
             return None, *self(x, residual)
 
         assert linear is not None
+        if key == kInt8DynamicTokenSym:
+            assert _TRITON_INT8_NORM_FN is not None
+            if allreduce:
+                x = tensor_model_parallel_all_reduce(x)
+            logger.info_once(
+                "Using Triton Single-Pass GemmaRMSNorm + Dynamic INT8 Quant "
+                "QuantizedActivation fusion (fast_algebraic=%s).",
+                _TRITON_INT8_NORM_FAST_MODE,
+            )
+            num_tokens = x.numel() // x.shape[-1]
+            q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
+            token_scale = torch.empty(
+                (num_tokens, 1), dtype=torch.float32, device=x.device
+            )
+            _TRITON_INT8_NORM_FN(
+                result=q,
+                scale=token_scale,
+                input=x,
+                weight=self.weight,
+                epsilon=self.variance_epsilon,
+                residual=residual,
+                is_gemma=True,
+                fast_algebraic=_TRITON_INT8_NORM_FAST_MODE,
+            )
+            qa = QuantizedActivation(
+                data=q,
+                scale=token_scale,
+                orig_dtype=x.dtype,
+                orig_shape=x.shape,
+                quant_key=key,
+            )
+            return qa, None, x if residual is None else residual
         if key == kFp8DynamicTokenSym:
             scale = None
         elif key == kNvfp4Dynamic:

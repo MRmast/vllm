@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from typing import Any, NamedTuple
 
 import torch
@@ -43,6 +44,22 @@ FP4_DTYPE = torch.uint8
 _RMS_NORM_OP = torch.ops.vllm_ir.rms_norm.default
 _FUSED_ADD_RMS_NORM_OP = torch.ops.vllm_ir.fused_add_rms_norm.default
 _FLASHINFER_ADD_RMSNORM_FP4QUANT: Any | None = None
+_TRITON_RMS_INT8_QUANT_OP: OpOverload | None = None
+_TRITON_FUSED_ADD_RMS_INT8_QUANT_OP: OpOverload | None = None
+
+if current_platform.is_cuda():
+    try:
+        # Importing registers `vllm::triton_(fused_add_)rms_norm_dynamic_int8_quant`.
+        import vllm.kernels.triton.fused_rms_norm_int8_quant  # noqa: F401
+    except Exception:
+        pass
+    else:
+        _TRITON_RMS_INT8_QUANT_OP = (
+            torch.ops.vllm.triton_rms_norm_dynamic_int8_quant.default
+        )
+        _TRITON_FUSED_ADD_RMS_INT8_QUANT_OP = (
+            torch.ops.vllm.triton_fused_add_rms_norm_dynamic_int8_quant.default
+        )
 
 
 def _flashinfer_fused_add_rms_norm_nvfp4_quant(
@@ -144,6 +161,12 @@ def empty_fp32(*args: Any, **kwargs: Any) -> torch.Tensor:
 def empty_i32(*args: Any, **kwargs: Any) -> torch.Tensor:
     return torch.empty(
         *args, **kwargs, dtype=torch.int32, device=current_platform.device_type
+    )
+
+
+def empty_i8(*args: Any, **kwargs: Any) -> torch.Tensor:
+    return torch.empty(
+        *args, **kwargs, dtype=torch.int8, device=current_platform.device_type
     )
 
 
@@ -769,6 +792,153 @@ class FusedAddRMSNormNvfp4QuantPattern:
         )
 
 
+def _int8_rms_supported_input_dtype(match: pm.Match) -> bool:
+    """Allow BF16/FP16 activations with either same-dtype or FP32 norm weights."""
+    for node in match.nodes:
+        if node.target in (_RMS_NORM_OP, _FUSED_ADD_RMS_NORM_OP):
+            x = node.args[0]
+            if isinstance(x, fx.Node) and x.meta["val"].dtype not in (
+                torch.bfloat16,
+                torch.float16,
+            ):
+                return False
+    return True
+
+
+class FusedAddRMSNormDynamicInt8QuantPattern:
+    """Fuse (Gemma) fused_add_rms_norm + dynamic_scaled_int8_quant into one
+    single-pass Triton kernel (`VLLM_ENABLE_TRITON_INT8_NORM_FUSION=1`).
+    """
+
+    def __init__(self, epsilon: float, is_gemma: bool = False) -> None:
+        assert _TRITON_FUSED_ADD_RMS_INT8_QUANT_OP is not None
+        self.epsilon = epsilon
+        self.is_gemma = is_gemma
+        self.FUSED_OP = _TRITON_FUSED_ADD_RMS_INT8_QUANT_OP
+
+    def register(self, pm_pass: PatternMatcherPass) -> None:
+        is_gemma = self.is_gemma
+
+        def pattern(
+            result: torch.Tensor,
+            scale: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            residual: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            w = weight.float() + 1.0 if is_gemma else weight
+            result_rms, updated_residual = vllm.ir.ops.fused_add_rms_norm(
+                input, residual, w, self.epsilon
+            )
+            at = auto_functionalized(
+                torch.ops._C.dynamic_scaled_int8_quant.default,
+                result=result,
+                input=result_rms,
+                scale=scale,
+                azp=None,
+            )
+            return at[1], updated_residual, at[2]
+
+        def replacement(
+            result: torch.Tensor,
+            scale: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            residual: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            at = auto_functionalized(
+                self.FUSED_OP,
+                result=result,
+                scale=scale,
+                input=input,
+                residual=residual,
+                weight=weight,
+                epsilon=self.epsilon,
+                is_gemma=is_gemma,
+            )
+            # result, residual, scale
+            return at[1], at[3], at[2]
+
+        inputs = [
+            empty_i8(5, 64),  # result
+            empty_fp32(5, 1),  # scale
+            empty_bf16(5, 64),  # input
+            empty_bf16(64),  # weight
+            empty_bf16(5, 64),  # residual
+        ]
+        pm.register_replacement(
+            pattern,
+            replacement,
+            inputs,
+            pm.fwd_only,
+            pm_pass,
+            extra_check=_int8_rms_supported_input_dtype,
+        )
+
+
+class RMSNormDynamicInt8QuantPattern:
+    """Fuse non-residual (Gemma) rms_norm + dynamic_scaled_int8_quant."""
+
+    def __init__(self, epsilon: float, is_gemma: bool = False) -> None:
+        assert _TRITON_RMS_INT8_QUANT_OP is not None
+        self.epsilon = epsilon
+        self.is_gemma = is_gemma
+        self.FUSED_OP = _TRITON_RMS_INT8_QUANT_OP
+
+    def register(self, pm_pass: PatternMatcherPass) -> None:
+        is_gemma = self.is_gemma
+
+        def pattern(
+            result: torch.Tensor,
+            scale: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            w = weight.float() + 1.0 if is_gemma else weight
+            result_rms = vllm.ir.ops.rms_norm(input, w, self.epsilon)
+            at = auto_functionalized(
+                torch.ops._C.dynamic_scaled_int8_quant.default,
+                result=result,
+                input=result_rms,
+                scale=scale,
+                azp=None,
+            )
+            return at[1], at[2]
+
+        def replacement(
+            result: torch.Tensor,
+            scale: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            at = auto_functionalized(
+                self.FUSED_OP,
+                result=result,
+                scale=scale,
+                input=input,
+                weight=weight,
+                epsilon=self.epsilon,
+                is_gemma=is_gemma,
+            )
+            # result, scale
+            return at[1], at[2]
+
+        inputs = [
+            empty_i8(5, 64),  # result
+            empty_fp32(5, 1),  # scale
+            empty_bf16(5, 64),  # input
+            empty_bf16(64),  # weight
+        ]
+        pm.register_replacement(
+            pattern,
+            replacement,
+            inputs,
+            pm.fwd_only,
+            pm_pass,
+            extra_check=_int8_rms_supported_input_dtype,
+        )
+
+
 class RMSNormQuantFusionPass(VllmPatternMatcherPass):
     """This pass fuses rms_norm & quant custom ops into a fused rms_norm_quant op.
     It also supports fused_add_rms_norm.
@@ -784,7 +954,36 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
 
         # Make sure fused add patterns are before simple rms norm,
         # as the latter is a subset of the former in torch ops
+        self.enable_triton_int8_fusion = (
+            os.getenv("VLLM_ENABLE_TRITON_INT8_NORM_FUSION", "0") == "1"
+            and _TRITON_FUSED_ADD_RMS_INT8_QUANT_OP is not None
+            and _TRITON_RMS_INT8_QUANT_OP is not None
+            and hasattr(torch.ops._C, "dynamic_scaled_int8_quant")
+        )
+        if self.enable_triton_int8_fusion:
+            logger.info_once(
+                "Enabled Triton (Gemma)RMSNorm + Dynamic INT8 Quant FX fusion "
+                "(fast_algebraic=%s).",
+                os.getenv("VLLM_TRITON_INT8_NORM_FAST_MODE", "0") == "1",
+            )
+
         for epsilon in [1e-5, 1e-6]:
+            if self.enable_triton_int8_fusion:
+                # Register Gemma patterns before generic patterns so `w.float() + 1.0`
+                # is folded into the kernel when present.
+                FusedAddRMSNormDynamicInt8QuantPattern(epsilon, is_gemma=True).register(
+                    self.patterns
+                )
+                FusedAddRMSNormDynamicInt8QuantPattern(
+                    epsilon, is_gemma=False
+                ).register(self.patterns)
+                RMSNormDynamicInt8QuantPattern(epsilon, is_gemma=True).register(
+                    self.patterns
+                )
+                RMSNormDynamicInt8QuantPattern(epsilon, is_gemma=False).register(
+                    self.patterns
+                )
+
             if _FLASHINFER_NVFP4_RMS_QUANT_OP is not None and (
                 current_platform.has_device_capability(100)
             ):
@@ -839,9 +1038,20 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
     @VllmInductorPass.time_and_log
     def __call__(self, graph: fx.Graph) -> None:
         self.matched_count = self.patterns.apply(graph)
-        logger.debug("Replaced %s patterns", self.matched_count)
+        if self.enable_triton_int8_fusion and self.matched_count > 0:
+            logger.info(
+                "RMSNormQuantFusionPass (Triton INT8 enabled) replaced %s patterns",
+                self.matched_count,
+            )
+        else:
+            logger.debug("Replaced %s patterns", self.matched_count)
 
     def uuid(self) -> str:
+        # Include INT8 fusion env toggles so Inductor cache invalidates cleanly.
+        int8_flags = (
+            os.getenv("VLLM_ENABLE_TRITON_INT8_NORM_FUSION", "0"),
+            os.getenv("VLLM_TRITON_INT8_NORM_FAST_MODE", "0"),
+        )
         return self.hash_source(
             self,
             RMSNormGroupQuantPattern,
@@ -852,4 +1062,6 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
             FusedAddRMSNormDynamicQuantPattern,
             FusedAddRMSNormGroupQuantPattern,
             FusedAddRMSNormNvfp4QuantPattern,
-        )
+            FusedAddRMSNormDynamicInt8QuantPattern,
+            RMSNormDynamicInt8QuantPattern,
+        ) + f"_int8_{int8_flags[0]}_{int8_flags[1]}"

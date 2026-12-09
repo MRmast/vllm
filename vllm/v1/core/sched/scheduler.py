@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -434,15 +435,43 @@ class Scheduler(SchedulerInterface):
         )
         # Cache-aware admission needs a prefix cache to consult, and reorders by
         # position, which only a FCFS queue has.
+        self.enable_cache_aware_aging_sched = (
+            os.getenv("VLLM_CACHE_AWARE_AGING_SCHED", "0") == "1"
+        )
+        self.enable_cache_aware_aging = os.getenv("VLLM_SCHED_AGING", "1") == "1"
+        self.cache_aware_starve_sec = max(
+            0.0, float(os.getenv("VLLM_SCHED_STARVE_SEC", "2.0"))
+        )
+        self.cache_aware_w_hit = float(os.getenv("VLLM_SCHED_W_HIT", "1.0"))
+        self.cache_aware_w_age = (
+            float(os.getenv("VLLM_SCHED_W_AGE", "0.8"))
+            if self.enable_cache_aware_aging
+            else 0.0
+        )
+        self.cache_aware_w_cost = float(os.getenv("VLLM_SCHED_W_COST", "0.2"))
+
+        configured_window = self.scheduler_config.cache_aware_admission_window
+        if configured_window == 0 and self.enable_cache_aware_aging_sched:
+            configured_window = max(0, int(os.getenv("VLLM_CACHE_AWARE_WINDOW", "32")))
+
         self.cache_aware_window = (
-            self.scheduler_config.cache_aware_admission_window
+            configured_window
             if self.policy == SchedulingPolicy.FCFS
             and self.cache_config.enable_prefix_caching
             else 0
         )
+        env_threshold = os.getenv("VLLM_CACHE_AWARE_THRESHOLD")
         self.cache_aware_threshold = (
-            self.scheduler_config.cache_aware_admission_threshold
+            float(env_threshold)
+            if env_threshold is not None
+            else self.scheduler_config.cache_aware_admission_threshold
         )
+        # Monotonic enqueue timestamps for anti-starvation aging (req_id -> sec).
+        self._req_enqueue_time: dict[str, float] = {}
+        # Lightweight telemetry to quantify CPU reordering overhead and rescues.
+        self._reorder_calls: int = 0
+        self._reorder_total_time_ms: float = 0.0
+        self._reorder_starvation_rescues: int = 0
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -1628,6 +1657,7 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
+                self._req_enqueue_time.pop(request_id, None)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
@@ -2729,6 +2759,7 @@ class Scheduler(SchedulerInterface):
             self.async_kv_waiting.remove_requests(stopped_preempted_reqs)
             self.deferred_waiting.difference_update(stopped_preempted_reqs)
         for request in continuing_reqs:
+            self._req_enqueue_time[request.request_id] = time.monotonic()
             self._enqueue_waiting_request(request)
 
         request_errors = self.grammar_compile_error_reqs
@@ -2956,9 +2987,58 @@ class Scheduler(SchedulerInterface):
             return
 
         # Deepest cached prefix first, arrival order breaking ties.
+        # When VLLM_CACHE_AWARE_AGING_SCHED=1, upgrade to a composite score
+        # combining prefix hit ratio, uncached prefill cost, and anti-starvation
+        # aging so cold requests cannot be starved indefinitely.
+        t0 = time.perf_counter()
         get_num_cached = self.kv_cache_manager.get_num_cached_tokens
         cached = {i: get_num_cached(head[i]) for i in slots}
-        order = sorted(slots, key=lambda i: (-cached[i], i))
+
+        if self.enable_cache_aware_aging_sched:
+            now = time.monotonic()
+            norm_len = max(float(self.max_model_len), 1.0)
+            starve_sec = self.cache_aware_starve_sec
+            use_aging = self.enable_cache_aware_aging
+            w_hit = self.cache_aware_w_hit
+            w_age = self.cache_aware_w_age
+            w_cost = self.cache_aware_w_cost
+
+            sort_keys: dict[int, tuple[int, float, int]] = {}
+            starving_count = 0
+            for i in slots:
+                req = head[i]
+                wait_s = max(
+                    0.0, now - self._req_enqueue_time.get(req.request_id, now)
+                )
+                if use_aging and starve_sec > 0.0 and wait_s >= starve_sec:
+                    # Hard anti-starvation guard: promote ahead of non-starving
+                    # requests, ordered by longest wait time first.
+                    sort_keys[i] = (0, -wait_s, i)
+                    starving_count += 1
+                else:
+                    prompt_len = max(req.num_prompt_tokens, 1)
+                    num_cached = cached[i]
+                    hit_ratio = num_cached / prompt_len
+                    uncached_tokens = max(prompt_len - num_cached, 0)
+                    age_term = (
+                        min(wait_s / starve_sec, 2.0)
+                        if (use_aging and starve_sec > 0.0)
+                        else 0.0
+                    )
+                    score = (
+                        w_hit * hit_ratio
+                        + w_age * age_term
+                        - w_cost * (uncached_tokens / norm_len)
+                    )
+                    sort_keys[i] = (1, -score, i)
+
+            order = sorted(slots, key=sort_keys.__getitem__)
+            self._reorder_starvation_rescues += starving_count
+        else:
+            order = sorted(slots, key=lambda i: (-cached[i], i))
+
+        self._reorder_calls += 1
+        self._reorder_total_time_ms += (time.perf_counter() - t0) * 1000.0
         if order == slots:
             return
 
@@ -2970,6 +3050,23 @@ class Scheduler(SchedulerInterface):
         self.waiting.remove_requests(head)
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
+
+    def get_cache_aware_debug_stats(self) -> dict[str, Any]:
+        """Return lightweight telemetry for cache-aware scheduling and eviction."""
+        pool = self.kv_cache_manager.block_pool
+        avg_reorder_ms = (
+            self._reorder_total_time_ms / self._reorder_calls
+            if self._reorder_calls > 0
+            else 0.0
+        )
+        return {
+            "reorder_calls": self._reorder_calls,
+            "avg_reorder_time_ms": avg_reorder_ms,
+            "starvation_rescues": self._reorder_starvation_rescues,
+            "hot_block_reprieves": pool.num_hot_block_reprieves,
+            "evicted_cached_blocks": pool.num_evicted_cached_blocks,
+            "evicted_hot_blocks": pool.num_evicted_hot_blocks,
+        }
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
@@ -3221,6 +3318,7 @@ class Scheduler(SchedulerInterface):
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
+            self._req_enqueue_time[request.request_id] = time.monotonic()
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
@@ -3332,6 +3430,7 @@ class Scheduler(SchedulerInterface):
 
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        self._req_enqueue_time.pop(request.request_id, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:

@@ -7,6 +7,10 @@ from collections.abc import Sequence
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+)
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -15,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     CUTLASS_BLOCK_FP8_SUPPORTED,
@@ -44,6 +49,12 @@ class CutlassInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
     @classmethod
     def can_implement(cls, c: Int8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
+
+    def input_quant_key(self) -> QuantKey | None:
+        """动态 per-token 对称 INT8 激活支持由上游融合 Norm+Quant 算子预量化后零拷贝传入。"""
+        if not self.config.is_static_input_scheme and self.config.input_symmetric:
+            return kInt8DynamicTokenSym
+        return None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         w_q_name, w_s_name, i_s_name, i_zp_name, azp_adj_name = self.layer_param_names
@@ -119,10 +130,28 @@ class CutlassInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         w_q, w_s, i_s, i_zp, azp_adj = self._get_layer_params(layer)
+
+        # 若上游融合 Norm+Quant 已产出预量化的 INT8 QuantizedActivation，
+        # 直接跳过 ops.scaled_int8_quant，零拷贝进入 CUTLASS W8A8 GEMM
+        qa = as_quantized_activation(x, self.input_quant_key())
+        if qa is not None:
+            orig_shape = qa.orig_shape
+            qa_flat = qa.flatten()
+            out = ops.cutlass_scaled_mm(
+                qa_flat.data,
+                w_q,
+                scale_a=qa_flat.scale,
+                scale_b=w_s,
+                out_dtype=qa_flat.orig_dtype,
+                bias=bias,
+            )
+            if len(orig_shape) > 2:
+                return out.view(*orig_shape[:-1], out.shape[-1])
+            return out
 
         # ops.scaled_int8_quant supports both dynamic and static quant:
         # * dynamic, i_s is None and x_s computed from x.
